@@ -1,0 +1,71 @@
+{
+  "name": "ssh-row-status",
+  "displayName": "SSH Row Status",
+  "publisher": "sdum-liu",
+  "author": "SDUM-Liu",
+  "version": "0.1.1",
+  "preview": true,
+  "description": "Show SSH port reachability beside existing Remote Explorer hosts on Windows. 在原生 SSH 主机行旁显示端口可达状态。",
+  "repository": {"type":"git","url":"https://github.com/SDUM-Liu/ssh-row-status.git"},
+  "homepage": "https://github.com/SDUM-Liu/ssh-row-status#readme",
+  "bugs": {"url":"https://github.com/SDUM-Liu/ssh-row-status/issues"},
+  "keywords": ["ssh", "remote explorer", "tcp", "windows", "reachability"],
+  "engines": { "vscode": "^1.96.0" },
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "categories": ["Other"],
+  "extensionKind": ["ui"],
+  "main": "./extension.js",
+  "activationEvents": ["onView:remoteTargets", "onStartupFinished"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": true },
+    "virtualWorkspaces": { "supported": true }
+  },
+  "scripts": {"test": "node --test hosts.test.js extension.test.js"},
+  "contributes": {
+    "commands": [
+      {"command":"sshRowStatus.start","category":"SSH 行状态","title":"启用状态点","icon":"$(pulse)"},
+      {"command":"sshRowStatus.stop","category":"SSH 行状态","title":"关闭状态点","icon":"$(circle-slash)"},
+      {"command":"sshRowStatus.refresh","category":"SSH 行状态","title":"立即刷新","icon":"$(sync)"},
+      {"command":"sshRowStatus.details","category":"SSH 行状态","title":"查看状态与诊断","icon":"$(list-unordered)"},
+      {"command":"sshRowStatus.inspect","category":"SSH 行状态","title":"查看此主机状态","icon":"$(pulse)"}
+    ],
+    "menus": {
+      "view/title": [
+        {"command":"sshRowStatus.start","when":"isWindows && view == remoteTargets && !sshRowStatus.enabled","group":"navigation@50"},
+        {"command":"sshRowStatus.details","when":"isWindows && view == remoteTargets && sshRowStatus.enabled","group":"navigation@50"},
+        {"command":"sshRowStatus.refresh","when":"isWindows && view == remoteTargets && sshRowStatus.enabled","group":"sshStatus@1"},
+        {"command":"sshRowStatus.stop","when":"isWindows && view == remoteTargets && sshRowStatus.enabled","group":"sshStatus@2"}
+      ],
+      "view/item/context": [
+        {"command":"sshRowStatus.inspect","when":"view == remoteTargets && viewItem == remote-explorer.sshRemoteTarget && sshRowStatus.enabled","group":"sshStatus@1"}
+      ],
+      "commandPalette": [
+        {"command":"sshRowStatus.start","when":"!sshRowStatus.enabled"},
+        {"command":"sshRowStatus.stop","when":"sshRowStatus.enabled"},
+        {"command":"sshRowStatus.inspect","when":"false"},
+        {"command":"sshRowStatus.refresh","when":"sshRowStatus.enabled"}
+      ]
+    },
+    "configuration": {
+      "title": "SSH 行状态",
+      "properties": {
+        "sshRowStatus.enabled": {
+          "type":"boolean","default":false,"scope":"application","ignoreSync":true,
+          "description":"允许本地辅助程序读取前台 VS Code 的远程主机树位置，并定期检查用户 SSH 配置中的直连 TCP 端口。"
+        },
+        "sshRowStatus.interval": {
+          "type":"integer","default":60,"minimum":15,"maximum":3600,"scope":"application",
+          "description":"活动窗口中自动检查 SSH 端口的间隔，单位为秒。"
+        },
+        "sshRowStatus.timeout": {
+          "type":"integer","default":3000,"minimum":500,"maximum":15000,"scope":"application",
+          "description":"单台主机的 TCP 连接超时时间，单位为毫秒。"
+        },
+        "sshRowStatus.exclude": {
+          "type":"array","items":{"type":"string"},"default":[],"scope":"application","ignoreSync":true,
+          "description":"不检查的 Host 别名，按完整别名匹配。"
+        }
+      }
+    }
+  }
+}
