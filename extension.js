@@ -41,19 +41,42 @@ function byItem(item, rows) {
     if (match) return match;
   }
 }
-function wire(pid, focused, rows) {
-  // Only send the display name and state. No sockets, credentials or SSH config in the renderer.
-  return JSON.stringify({pid, focused, rows: focused ? rows.map(({alias,state}) => ({alias,state})) : []}) + '\n';
+const excludedReason = '已从检测中排除';
+const reasonCodes = new Map([
+  [excludedReason, 'excluded'], ['经跳板机或代理连接', 'proxy'],
+  ['连接超时', 'timeout'], ['ETIMEDOUT', 'timeout'], ['ECONNREFUSED', 'refused'],
+  ['ENOTFOUND', 'dns'], ['EAI_AGAIN', 'dns'], ['EAI_NODATA', 'dns'], ['EAI_NONAME', 'dns'],
+  ['ENETDOWN', 'network'], ['ENETUNREACH', 'network'], ['EHOSTDOWN', 'network'],
+  ['EHOSTUNREACH', 'network'], ['ECONNRESET', 'network'], ['EADDRNOTAVAIL', 'network']
+]);
+function latency({state, ms}) {
+  return state === 'online' && Number.isInteger(ms) && ms >= 0 && ms <= 0x7fffffff ? ms : null;
+}
+function wire(pid, focused, rows, light = false, indent = 8) {
+  // Keep addresses, ports and raw diagnostics out of the renderer.
+  const items = focused ? rows.map(row => {
+    const { alias, state, reason } = row;
+    const reasonCode = state === 'online' || state === 'pending' ? '' : (reasonCodes.get(reason) ?? 'unknown');
+    return {alias, state, ms: latency(row), reasonCode};
+  }) : [];
+  const spacing = Number.isInteger(indent) ? Math.min(40, Math.max(4, indent)) : 8;
+  return JSON.stringify({pid, focused, light: !!light, indent: spacing, rows: items}) + '\n';
 }
 async function checkAll(hosts, timeout, excluded, probe, valid, update) {
   let next = 0;
   async function worker() {
     while (next < hosts.length && valid()) {
       const row = hosts[next++];
-      const reason = excluded.has(row.alias.toLowerCase()) ? '已从检测中排除' : row.skip;
-      const result = reason ? {state:'unknown', reason, ms:null} : await probe(row, timeout);
+      const reason = excluded.has(row.alias.toLowerCase()) ? excludedReason : row.skip;
+      let result;
+      try {
+        result = reason ? {state:'unknown', reason} : await probe(row, timeout);
+      } catch {
+        result = {state:'unknown', reason:'检测失败'};
+      }
       if (!valid()) return;
-      Object.assign(row, result);
+      // Replace the entire observation at once, including on timeout and skipped probes.
+      Object.assign(row, {state: result.state, ms: latency(result), reason: result.reason || ''});
       update();
     }
   }
@@ -66,31 +89,45 @@ function activate(context) {
   const opt = (key, fallback) => setting(vscode, 'sshRowStatus', key, fallback);
   const register = (name, fn) => context.subscriptions.push(commands.registerCommand('sshRowStatus.'+name, fn));
   let running = false, disposed = false, render, generation = 0, rows = [], refreshTimer, sendTimer;
-  let lastCheck = 0, diagnostic = health.starting, errorMessage = '', task;
+  let lastCheck = 0, diagnostic = health.starting, errorMessage = '', task, lastPayload;
   const pid = Number(process.env.VSCODE_PID) || process.ppid;
   function send() {
     clearTimeout(sendTimer);
     sendTimer = undefined;
-    if (render?.stdin.writable && !render.stdin.destroyed)
-      render.stdin.write(wire(pid, running && window.state.focused, rows));
+    if (!render?.stdin?.writable || render.stdin.destroyed) return;
+    const kind = window.activeColorTheme?.kind;
+    const light = kind != null && (kind === vscode.ColorThemeKind?.Light || kind === vscode.ColorThemeKind?.HighContrastLight);
+    const payload = wire(pid, running && window.state.focused, rows, light,
+      setting(vscode, 'workbench.tree', 'indent', 8));
+    if (payload === lastPayload) return;
+    lastPayload = payload;
+    render.stdin.write(payload);
   }
   function queue() { if (!sendTimer) sendTimer = setTimeout(send, 125); }
   function startRenderer() {
     diagnostic = health.starting;
-    const child = cp.spawn(context.asAbsolutePath('Overlay.exe'), [], {
-      windowsHide: true, shell:false, stdio:['pipe','pipe','ignore']
-    });
-    render = child;
+    lastPayload = undefined;
+    let child;
     const failed = () => {
       if (render !== child) return;
       render = undefined;
       diagnostic = health.failed;
-      if (!child.killed && child.exitCode === null) child.kill();
+      if (child && !child.killed && child.exitCode === null) child.kill();
       void window.showWarningMessage('SSH 行状态 · ' + diagnostic, '查看结果')
         .then(answer => { if (answer) void details(); });
     };
+    try {
+      child = cp.spawn(context.asAbsolutePath('Overlay.exe'), [], {
+        windowsHide: true, shell:false, stdio:['pipe','pipe','ignore']
+      });
+    } catch {
+      failed();
+      return;
+    }
+    render = child;
     child.on('error', failed);
     child.on('exit', failed);
+    if (!child.stdin || !child.stdout) { failed(); return; }
     child.stdin.on('error', failed);
     child.stdout.on('error', failed);
     const input = readline.createInterface({input: child.stdout});
@@ -141,10 +178,14 @@ function activate(context) {
       const excluded = new Set(opt('exclude', []).map(x=>String(x).toLowerCase()));
       const old = new Map(rows.map(row=>[row.alias, row]));
       rows = hosts.map(entry => {
+        const reason = excluded.has(entry.alias.toLowerCase()) ? excludedReason : entry.skip;
+        if (reason) return {...entry, state:'unknown', ms:null, reason};
         const prev = old.get(entry.alias);
-        if (prev && entry.host === prev.host && entry.port === prev.port && !entry.skip && !excluded.has(entry.alias.toLowerCase()))
-          return {...entry, state:prev.state, ms:prev.ms, reason:prev.reason};
-        return {...entry, state: entry.skip ? 'unknown' : 'pending', reason: entry.skip || ''};
+        // An unchanged endpoint keeps its last completed result until the replacement arrives.
+        if (prev && entry.host === prev.host && entry.port === prev.port &&
+            (prev.state === 'online' || prev.state === 'offline'))
+          return {...entry, state:prev.state, ms:latency(prev), reason:prev.reason};
+        return {...entry, state:'pending', ms:null, reason:''};
       });
       send();
       await checkAll(rows, Math.max(500,Math.min(15000,Number(opt('timeout',3000)) || 3000)),
@@ -190,8 +231,8 @@ function activate(context) {
       && workspace.getConfiguration('sshRowStatus').inspect('enabled')?.globalValue === true;
     void commands.executeCommand('setContext', 'sshRowStatus.enabled', allowed);
     running = allowed;
-    pause();
     rows = []; lastCheck = 0; errorMessage = '';
+    pause();
     if (!running) { stopRenderer(); return; }
     if (window.state.focused) {
       if (!render) startRenderer();
@@ -214,6 +255,7 @@ function activate(context) {
     if (errorMessage) void window.showWarningMessage(errorMessage);
   });
   context.subscriptions.push(
+    window.onDidChangeActiveColorTheme(send),
     window.onDidChangeWindowState(state => {
       if (!running) return;
       if (!state.focused) { pause(); return; }
@@ -223,6 +265,7 @@ function activate(context) {
     }),
     workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('sshRowStatus') || event.affectsConfiguration('remote.SSH.configFile')) syncSettings();
+      else if (event.affectsConfiguration('workbench.tree.indent')) send();
     }),
     {dispose() { disposed = true; running = false; pause(); stopRenderer(); }}
   );

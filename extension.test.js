@@ -17,10 +17,55 @@ test('inspector matches aliases exactly, unknown signature falls back to the ful
   assert.equal(byItem(null,rows),undefined);
   assert.equal(byItem({name:'gpu'},rows),undefined);
 });
-test('renderer receives only aliases and statuses when focused', () => {
-  const rows = [{alias:'计算机A',host:'private.invalid',port:22,state:'online',reason:'private'}];
-  assert.deepEqual(JSON.parse(wire(42,true,rows)),{pid:42,focused:true,rows:[{alias:'计算机A',state:'online'}]});
+test('renderer receives only aliases and observations when focused, with safe theme defaults', () => {
+  const rows = [{alias:'计算机A',host:'private.invalid',port:22,state:'online',ms:0,reason:'private'}];
+  assert.deepEqual(JSON.parse(wire(42,true,rows)),{
+    pid:42,focused:true,light:false,indent:8,rows:[{alias:'计算机A',state:'online',ms:0,reasonCode:''}]
+  });
   assert.deepEqual(JSON.parse(wire(42,false,rows)).rows,[]);
+  assert.equal(JSON.parse(wire(42,true,rows,true,500)).indent,40);
+  assert.equal(JSON.parse(wire(42,true,rows,false,0)).indent,4);
+  assert.equal(JSON.parse(wire(42,true,rows,false,NaN)).indent,8);
+});
+test('non-reachable hosts never leak stale timings or raw failure details', () => {
+  const samples = [
+    ['offline','连接超时','timeout'], ['offline','ETIMEDOUT','timeout'],
+    ['offline','ECONNREFUSED','refused'], ['offline','ENOTFOUND','dns'],
+    ['offline','EAI_AGAIN','dns'], ['offline','ENETUNREACH','network'],
+    ['unknown','经跳板机或代理连接','proxy'], ['unknown','已从检测中排除','excluded'],
+    ['offline','private.invalid:22','unknown'], ['pending','ENOTFOUND','']
+  ];
+  for (const [state,reason,reasonCode] of samples) {
+    const row = {alias:'lab',host:'private.invalid',port:22,state,ms:25,reason};
+    assert.deepEqual(JSON.parse(wire(42,true,[row])).rows[0],{alias:'lab',state,ms:null,reasonCode});
+  }
+  for (const ms of [undefined, null, '4', -1, 3.2, Infinity, NaN, 2147483648]) {
+    assert.equal(JSON.parse(wire(42,true,[{alias:'lab',state:'online',ms}])).rows[0].ms,null);
+  }
+});
+test('a refresh replaces the old result atomically and cancellation discards late results', async () => {
+  const row = {alias:'lab', state:'online',ms:22,reason:'OK'};
+  let resolve, active=true;
+  const probe = () => new Promise(done=>{resolve=done;});
+  const frames=[];
+  const check = () => checkAll([row],500,new Set(),probe,()=>active,()=>frames.push({...row}));
+  const first = check();
+  assert.equal(frames.length,0);
+  assert.equal(row.ms,22);
+  resolve({state:'offline',reason:'ETIMEDOUT'});
+  await first;
+  assert.deepEqual(frames,[{alias:'lab',state:'offline',ms:null,reason:'ETIMEDOUT'}]);
+  const second = check();
+  active=false;
+  resolve({state:'online',ms:10});
+  await second;
+  assert.equal(frames.length,1);
+  assert.equal(row.ms,null);
+  active=true;
+  await checkAll([row],500,new Set(),async()=>{throw Error('private.invalid')},()=>active,()=>{});
+  assert.equal(row.state,'unknown');
+  assert.equal(row.ms,null);
+  assert.equal(JSON.parse(wire(42,true,[row])).rows[0].reasonCode,'unknown');
 });
 test('workspace settings cannot supply a path', () => {
   const userPath = path.resolve('fictional', 'config');
@@ -48,16 +93,19 @@ test('inactive by default, opt-in starts renderer, focus and stop clear it', {sk
   const fakePath = path.resolve('fake-test-config');
   const prefs = {configFile:fakePath};
   const handlers=new Map(), frames=[], settings=[], subscriptions=[];
-  let focus, change, show, ended=false, reads=0, launches=0;
+  let focus, change, theme, show, ended=false, reads=0, launches=0;
   const noop = {dispose(){}};
   const api = {
     ConfigurationTarget:{Global:1},
+    ColorThemeKind:{Light:1,Dark:2,HighContrast:3,HighContrastLight:4},
     commands:{
       registerCommand(name,fn) { handlers.set(name,fn); return noop; },
       executeCommand(id,key,value) { settings.push([id,key,value]); }
     },
     window: {
       state:{focused:true},
+      activeColorTheme:{kind:2},
+      onDidChangeActiveColorTheme(fn) {theme=fn;return noop;},
       onDidChangeWindowState(fn) {focus=fn;return noop;},
       showInformationMessage:async (msg,opts,button)=>button,
       showQuickPick:async list=>{show=list;},
@@ -91,12 +139,33 @@ test('inactive by default, opt-in starts renderer, focus and stop clear it', {sk
   assert.equal(launches,0); assert.equal(reads,0);
   await invoke('start'); await wait(25);
   assert.equal(launches,1); assert.equal(reads,1);
-  assert.deepEqual(frames.at(-1).rows,[{alias:'gpu1',state:'unknown'}]);
+  assert.deepEqual(frames.at(-1).rows,[{alias:'gpu1',state:'unknown',ms:null,reasonCode:'proxy'}]);
+  assert.equal(frames.at(-1).light,false);
+  assert.equal(frames.at(-1).indent,8);
+  const count = frames.length;
+  for (const kind of [1,1,4,3,2]) {
+    api.window.activeColorTheme={kind}; theme(api.window.activeColorTheme);
+    assert.equal(frames.at(-1).light,kind===1||kind===4);
+  }
+  assert.equal(frames.length,count+2);
+  prefs.indent=17;
+  change({affectsConfiguration:key=>key==='workbench.tree.indent'});
+  assert.equal(frames.at(-1).indent,17);
+  assert.equal(reads,1);
+  assert.equal(launches,1);
+  const seen=frames.length;
+  await invoke('refresh');
+  assert.equal(reads,2);
+  assert.equal(frames.length,seen);
   await invoke('details');
   assert.equal(show.length,1);
   api.window.state.focused=false; focus(api.window.state);
   assert.equal(frames.at(-1).focused,false); assert.equal(frames.at(-1).rows.length,0);
+  api.window.activeColorTheme={kind:4}; theme(api.window.activeColorTheme);
+  assert.equal(frames.at(-1).light,true);
+  assert.deepEqual(frames.at(-1).rows,[]);
   api.window.state.focused=true; focus(api.window.state);
+  assert.equal(frames.at(-1).rows.length,1);
   await invoke('stop'); await wait(15);
   assert.equal(ended,true); assert.equal(settings.at(-1)[2],false);
 });
